@@ -1,14 +1,15 @@
 {
   "schemaVersion": 1,
   "id": "deathsickle",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "name": "Death's Sickle",
   "description": "Çizmeli Kedi'deki Ölüm'ün orağı. Manhunt için.",
   "authors": ["Sen & Claude"],
   "license": "MIT",
   "environment": "*",
   "entrypoints": {
-    "main": ["com.deathsickle.DeathSickleMod"]
+    "main": ["com.deathsickle.DeathSickleMod"],
+    "client": ["com.deathsickle.DeathSickleClient"]
   },
   "depends": {
     "fabricloader": ">=0.15.0",

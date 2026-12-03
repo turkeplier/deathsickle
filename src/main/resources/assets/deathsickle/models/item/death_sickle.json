@@ -2,5 +2,73 @@
   "parent": "minecraft:item/handheld",
   "textures": {
     "layer0": "deathsickle:item/death_sickle"
-  }
+  },
+  "overrides": [
+    {
+      "predicate": {
+        "deathsickle:spin": 0.0833
+      },
+      "model": "deathsickle:item/death_sickle_spin_1"
+    },
+    {
+      "predicate": {
+        "deathsickle:spin": 0.1667
+      },
+      "model": "deathsickle:item/death_sickle_spin_2"
+    },
+    {
+      "predicate": {
+        "deathsickle:spin": 0.25
+      },
+      "model": "deathsickle:item/death_sickle_spin_3"
+    },
+    {
+      "predicate": {
+        "deathsickle:spin": 0.3333
+      },
+      "model": "deathsickle:item/death_sickle_spin_4"
+    },
+    {
+      "predicate": {
+        "deathsickle:spin": 0.4167
+      },
+      "model": "deathsickle:item/death_sickle_spin_5"
+    },
+    {
+      "predicate": {
+        "deathsickle:spin": 0.5
+      },
+      "model": "deathsickle:item/death_sickle_spin_6"
+    },
+    {
+      "predicate": {
+        "deathsickle:spin": 0.5833
+      },
+      "model": "deathsickle:item/death_sickle_spin_7"
+    },
+    {
+      "predicate": {
+        "deathsickle:spin": 0.6667
+      },
+      "model": "deathsickle:item/death_sickle_spin_8"
+    },
+    {
+      "predicate": {
+        "deathsickle:spin": 0.75
+      },
+      "model": "deathsickle:item/death_sickle_spin_9"
+    },
+    {
+      "predicate": {
+        "deathsickle:spin": 0.8333
+      },
+      "model": "deathsickle:item/death_sickle_spin_10"
+    },
+    {
+      "predicate": {
+        "deathsickle:spin": 0.9167
+      },
+      "model": "deathsickle:item/death_sickle_spin_11"
+    }
+  ]
 }

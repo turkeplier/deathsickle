@@ -6,34 +6,63 @@ import net.minecraft.entity.effect.StatusEffects;
 import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.SwordItem;
-import net.minecraft.item.ToolMaterials;
+import net.minecraft.item.ToolMaterial;
 import net.minecraft.nbt.NbtCompound;
 import net.minecraft.particle.ParticleTypes;
+import net.minecraft.recipe.Ingredient;
+import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.sound.SoundCategory;
 import net.minecraft.sound.SoundEvents;
+import net.minecraft.text.Text;
 import net.minecraft.util.Hand;
 import net.minecraft.util.TypedActionResult;
-import net.minecraft.util.math.Box;
+import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.World;
 
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+
 /**
  * Ölümün Orağı
- *  - Hasar/dayanıklılık: elmas kılıçla aynı (ToolMaterials.DIAMOND, 3, -2.4)
- *  - 1. sağ tık: çevrilme efekti + Hız II + Güç I (10 sn), orak "aktif" olur
- *  - Aktifken yerde koşarsan orak yere sürtünüp kıvılcım çıkarır
- *  - 2. sağ tık (aktifken): 8 blok ileri atılma, aktiflik biter
+ *  - Hasar: elmas kılıçla aynı (7). Dayanıklılık: sonsuz.
+ *  - 1. sağ tık: elde çevirme animasyonu + Hız II & Güç I (20 sn)
+ *  - Aktifken yerde koşarsan kıvılcım çıkar
+ *  - 2. sağ tık (aktifken): baktığın yöne ~8 blok ileri atılma, çarptığın oyuncuya hasar
+ *  - Elindeyken en yakın kaçanı action bar'da gösterir (pusula)
+ *  - Kaçan yaklaşınca ıslık sesi çalar
  */
 public class DeathSickleItem extends SwordItem {
-    private static final String ACTIVE_KEY = "ActiveUntil";
-    private static final int ACTIVE_TICKS = 200;   // 10 saniye
-    private static final int DASH_DISTANCE = 8;    // blok
-    private static final int CLICK_COOLDOWN = 20;  // tık basılı tutulunca yanlışlıkla dash olmasın
+    public static final String ACTIVE_KEY = "ActiveUntil";
+    public static final String SPIN_KEY = "SpinStart";
+    public static final int SPIN_TICKS = 12;
+
+    private static final int ACTIVE_TICKS = 400;      // 20 saniye
+    private static final int CLICK_COOLDOWN = 20;
     private static final int DASH_COOLDOWN = 40;
+    private static final double WHISTLE_RANGE = 48.0;
+
+    /** İstemci tarafı: oyuncunun çevirmeyi başlattığı an (anında, ağ gecikmesi olmadan oynasın diye). */
+    public static final Map<UUID, Long> SPIN_STARTS = new ConcurrentHashMap<>();
+    /** Sunucu tarafı: oyuncunun bir önceki tick'teki konumu (sunucu oyuncu hızını tutmaz, biz hesaplıyoruz). */
+    private static final Map<UUID, Vec3d> LAST_POS = new ConcurrentHashMap<>();
+
+    private static final String[] ARROWS = {"↑", "↗", "→", "↘", "↓", "↙", "←", "↖"};
+
+    /** Elmas kılıçla aynı hasar, dayanıklılık 0 = kırılmaz. */
+    private static final ToolMaterial MATERIAL = new ToolMaterial() {
+        @Override public int getDurability() { return 0; }
+        @Override public float getMiningSpeedMultiplier() { return 8.0f; }
+        @Override public float getAttackDamage() { return 3.0f; }
+        @Override public int getMiningLevel() { return 3; }
+        @Override public int getEnchantability() { return 10; }
+        @Override public Ingredient getRepairIngredient() { return Ingredient.EMPTY; }
+    };
 
     public DeathSickleItem(Settings settings) {
-        super(ToolMaterials.DIAMOND, 3, -2.4f, settings);
+        super(MATERIAL, 3, -2.4f, settings);
     }
 
     private static boolean isActive(ItemStack stack, World world) {
@@ -49,11 +78,15 @@ public class DeathSickleItem extends SwordItem {
             return TypedActionResult.fail(stack);
         }
 
-        if (!world.isClient && world instanceof ServerWorld sw) {
+        if (world.isClient && !isActive(stack, world)) {
+            SPIN_STARTS.put(player.getUuid(), world.getTime());
+        }
+
+        if (!world.isClient && world instanceof ServerWorld sw && player instanceof ServerPlayerEntity sp) {
             if (isActive(stack, world)) {
-                dash(sw, player, stack, hand);
+                dash(sw, sp, stack);
             } else {
-                activate(sw, player, stack);
+                activate(sw, sp, stack);
             }
         }
 
@@ -61,111 +94,164 @@ public class DeathSickleItem extends SwordItem {
         return TypedActionResult.success(stack, world.isClient());
     }
 
-    private void activate(ServerWorld world, PlayerEntity player, ItemStack stack) {
-        stack.getOrCreateNbt().putLong(ACTIVE_KEY, world.getTime() + ACTIVE_TICKS);
+    private void activate(ServerWorld world, ServerPlayerEntity player, ItemStack stack) {
+        NbtCompound nbt = stack.getOrCreateNbt();
+        nbt.putLong(ACTIVE_KEY, world.getTime() + ACTIVE_TICKS);
+        nbt.putLong(SPIN_KEY, world.getTime()); // istemci bunu görüp animasyonu oynatır
 
         player.addStatusEffect(new StatusEffectInstance(StatusEffects.SPEED, ACTIVE_TICKS, 1));
         player.addStatusEffect(new StatusEffectInstance(StatusEffects.STRENGTH, ACTIVE_TICKS, 0));
         player.getItemCooldownManager().set(this, CLICK_COOLDOWN);
 
-        // Çevirme efekti: oyuncunun etrafında dönen süpürme parçacıkları
         Vec3d c = player.getPos().add(0, 1.0, 0);
-        for (int i = 0; i < 16; i++) {
-            double a = (Math.PI * 2 / 16) * i;
+        for (int i = 0; i < 8; i++) {
+            double a = (Math.PI * 2 / 8) * i;
             world.spawnParticles(ParticleTypes.SWEEP_ATTACK,
-                    c.x + Math.cos(a) * 1.3, c.y, c.z + Math.sin(a) * 1.3,
-                    1, 0, 0, 0, 0);
+                    c.x + Math.cos(a) * 1.3, c.y, c.z + Math.sin(a) * 1.3, 1, 0, 0, 0, 0);
         }
-        world.spawnParticles(ParticleTypes.CRIT, c.x, c.y, c.z, 12, 0.6, 0.4, 0.6, 0.2);
         world.playSound(null, player.getX(), player.getY(), player.getZ(),
                 SoundEvents.ENTITY_PLAYER_ATTACK_SWEEP, SoundCategory.PLAYERS, 1.0f, 0.6f);
         world.playSound(null, player.getX(), player.getY(), player.getZ(),
                 SoundEvents.ITEM_TRIDENT_RIPTIDE_1, SoundCategory.PLAYERS, 0.4f, 1.4f);
     }
 
-    private void dash(ServerWorld world, PlayerEntity player, ItemStack stack, Hand hand) {
-        // Yatay bakış yönü (yukarı/aşağı bakınca bile düz ileri atılır)
-        Vec3d look = player.getRotationVec(1.0f);
-        Vec3d dir = new Vec3d(look.x, 0, look.z);
-        if (dir.lengthSquared() < 1.0E-4) {
-            dir = Vec3d.fromPolar(0, player.getYaw());
-        }
-        dir = dir.normalize();
-
-        Vec3d start = player.getPos();
-        Box box = player.getBoundingBox();
-
-        // 0.25'lik adımlarla ilerle, duvara çarparsan dur
-        double traveled = 0;
-        for (double d = 0.25; d <= DASH_DISTANCE; d += 0.25) {
-            Box moved = box.offset(dir.x * d, 0, dir.z * d);
-            if (!world.isSpaceEmpty(player, moved)) break;
-            traveled = d;
-        }
-
-        if (traveled > 0) {
-            Vec3d end = start.add(dir.multiply(traveled));
-
-            // Yol boyunca iz bırak
-            for (double d = 0; d <= traveled; d += 0.5) {
-                Vec3d p = start.add(dir.multiply(d));
-                world.spawnParticles(ParticleTypes.SWEEP_ATTACK, p.x, p.y + 1.0, p.z, 1, 0, 0, 0, 0);
-                world.spawnParticles(ParticleTypes.CLOUD, p.x, p.y + 0.2, p.z, 2, 0.1, 0.05, 0.1, 0.01);
-            }
-
-            player.requestTeleport(end.x, end.y, end.z);
-            player.fallDistance = 0;
-        }
+    private void dash(ServerWorld world, ServerPlayerEntity player, ItemStack stack) {
+        // Tam baktığı yön: yukarı bakarsan havaya, aşağı bakarsan yere doğru atılır
+        DashHandler.start(player, player.getRotationVector());
 
         world.playSound(null, player.getX(), player.getY(), player.getZ(),
                 SoundEvents.ENTITY_PLAYER_ATTACK_SWEEP, SoundCategory.PLAYERS, 1.0f, 0.8f);
         world.playSound(null, player.getX(), player.getY(), player.getZ(),
                 SoundEvents.ENTITY_ENDER_DRAGON_FLAP, SoundCategory.PLAYERS, 0.6f, 1.5f);
 
-        // Aktiflik biter
         stack.getOrCreateNbt().remove(ACTIVE_KEY);
         player.getItemCooldownManager().set(this, DASH_COOLDOWN);
-        stack.damage(1, player, p -> p.sendToolBreakStatus(hand));
     }
 
     @Override
     public void inventoryTick(ItemStack stack, World world, Entity entity, int slot, boolean selected) {
         super.inventoryTick(stack, world, entity, slot, selected);
 
-        if (world.isClient || !(world instanceof ServerWorld sw) || !(entity instanceof PlayerEntity player)) return;
+        if (world.isClient || !(world instanceof ServerWorld sw) || !(entity instanceof ServerPlayerEntity player)) return;
 
+        long time = world.getTime();
         NbtCompound nbt = stack.getNbt();
-        if (nbt == null || !nbt.contains(ACTIVE_KEY)) return;
 
-        // Süre dolduysa temizle
-        if (nbt.getLong(ACTIVE_KEY) <= world.getTime()) {
+        // Aktiflik süresi dolduysa temizle
+        if (nbt != null && nbt.contains(ACTIVE_KEY) && nbt.getLong(ACTIVE_KEY) <= time) {
             nbt.remove(ACTIVE_KEY);
-            return;
+        }
+
+        // Islık: yakında kaçan varsa, yaklaştıkça sıklaşır
+        if (time % 20 == 0) {
+            ServerPlayerEntity runner = nearestRunner(sw, player);
+            if (runner != null) {
+                double dist = runner.distanceTo(player);
+                if (dist < WHISTLE_RANGE) {
+                    int periodSeconds = dist < 16 ? 3 : (dist < 32 ? 5 : 8);
+                    if ((time / 20) % periodSeconds == 0) {
+                        sw.playSound(null, player.getX(), player.getY(), player.getZ(),
+                                DeathSickleMod.WHISTLE, SoundCategory.HOSTILE, 3.0f, 1.0f);
+                    }
+                }
+            }
         }
 
         boolean inHand = selected || player.getOffHandStack() == stack;
-        if (!inHand || !player.isOnGround()) return;
+        if (!inHand) return;
 
-        Vec3d vel = player.getVelocity();
-        double horizSq = vel.x * vel.x + vel.z * vel.z;
-        if (horizSq < 0.003) return; // durunca kıvılcım yok
+        // Pusula: en yakın kaçanı action bar'da göster
+        if (time % 5 == 0) {
+            long left = (nbt != null && nbt.contains(ACTIVE_KEY)) ? nbt.getLong(ACTIVE_KEY) - time : 0;
+            showCompass(sw, player, left > 0 ? (int) Math.ceil(left / 20.0) : 0);
+        }
 
-        // Orak yerde sürtünüyor: ayağın biraz önünde kıvılcım
+        // Kıvılcım: aktifken yerde koşuyorsan orak yere sürtünür
+        Vec3d now = player.getPos();
+        Vec3d last = LAST_POS.put(player.getUuid(), now);
+        if (nbt == null || !nbt.contains(ACTIVE_KEY) || !player.isOnGround() || last == null) return;
+
+        double dx = now.x - last.x;
+        double dz = now.z - last.z;
+        double sq = dx * dx + dz * dz;
+        if (sq < 0.0009 || sq > 16) return; // duruyorsa ya da ışınlandıysa yok
+
         Vec3d fwd = Vec3d.fromPolar(0, player.getYaw()).normalize();
-        Vec3d p = player.getPos().add(fwd.multiply(0.6)).add(0, 0.05, 0);
-        sw.spawnParticles(ParticleTypes.FLAME, p.x, p.y, p.z, 2, 0.1, 0.02, 0.1, 0.03);
-        sw.spawnParticles(ParticleTypes.CRIT, p.x, p.y + 0.05, p.z, 3, 0.12, 0.03, 0.12, 0.15);
-
-        if (world.getTime() % 6 == 0) {
+        Vec3d right = new Vec3d(-fwd.z, 0, fwd.x);
+        Vec3d p = now.add(fwd.multiply(0.7)).add(right.multiply(0.35)).add(0, 0.05, 0);
+        sw.spawnParticles(ParticleTypes.FLAME, p.x, p.y, p.z, 3, 0.12, 0.02, 0.12, 0.03);
+        sw.spawnParticles(ParticleTypes.CRIT, p.x, p.y + 0.05, p.z, 6, 0.15, 0.03, 0.15, 0.2);
+        if (time % 3 == 0) {
+            sw.spawnParticles(ParticleTypes.LAVA, p.x, p.y + 0.05, p.z, 1, 0.1, 0.0, 0.1, 0.0);
+        }
+        if (time % 5 == 0) {
             sw.playSound(null, p.x, p.y, p.z, SoundEvents.BLOCK_GRINDSTONE_USE,
-                    SoundCategory.PLAYERS, 0.15f, 1.7f);
+                    SoundCategory.PLAYERS, 0.25f, 1.6f);
         }
     }
 
-    // Aktifken parıltı efekti
+    // ---------- Pusula / kaçan bulma ----------
+
+    private static boolean holdsSickle(PlayerEntity p) {
+        return p.getMainHandStack().isOf(DeathSickleMod.DEATH_SICKLE)
+                || p.getOffHandStack().isOf(DeathSickleMod.DEATH_SICKLE);
+    }
+
+    /** Aynı boyuttaki en yakın "kaçan": orağı elinde tutmayan, izleyici olmayan oyuncu. */
+    private static ServerPlayerEntity nearestRunner(ServerWorld world, ServerPlayerEntity hunter) {
+        ServerPlayerEntity best = null;
+        double bestDist = Double.MAX_VALUE;
+        for (ServerPlayerEntity p : world.getPlayers()) {
+            if (p == hunter || p.isSpectator() || !p.isAlive() || holdsSickle(p)) continue;
+            double d = p.squaredDistanceTo(hunter);
+            if (d < bestDist) {
+                bestDist = d;
+                best = p;
+            }
+        }
+        return best;
+    }
+
+    private static void showCompass(ServerWorld world, ServerPlayerEntity hunter, int secondsLeft) {
+        String timer = secondsLeft > 0 ? " §8| §6⚡ " + secondsLeft + " sn" : "";
+        ServerPlayerEntity target = nearestRunner(world, hunter);
+
+        if (target == null) {
+            // Aynı boyutta yoksa başka boyutta var mı?
+            for (ServerPlayerEntity p : world.getServer().getPlayerManager().getPlayerList()) {
+                if (p != hunter && !p.isSpectator() && !holdsSickle(p) && p.getServerWorld() != world) {
+                    hunter.sendMessage(Text.literal("§e" + p.getName().getString() + " §7başka bir boyutta" + timer), true);
+                    return;
+                }
+            }
+            hunter.sendMessage(Text.literal("§7Kaçan bulunamadı" + timer), true);
+            return;
+        }
+
+        double dx = target.getX() - hunter.getX();
+        double dz = target.getZ() - hunter.getZ();
+        double targetYaw = Math.toDegrees(Math.atan2(-dx, dz));
+        double rel = MathHelper.wrapDegrees(targetYaw - hunter.getYaw());
+        int idx = (((int) Math.round(rel / 45.0)) + 8) % 8;
+
+        int dist = (int) Math.round(hunter.distanceTo(target));
+        double dy = target.getY() - hunter.getY();
+        String vertical = dy > 8 ? " §b▲" : (dy < -8 ? " §b▼" : "");
+
+        hunter.sendMessage(Text.literal("§c" + ARROWS[idx] + " §f" + target.getName().getString()
+                + " §7· " + dist + " blok" + vertical + timer), true);
+    }
+
+    // Aktifken parıltı
     @Override
     public boolean hasGlint(ItemStack stack) {
         NbtCompound nbt = stack.getNbt();
         return super.hasGlint(stack) || (nbt != null && nbt.contains(ACTIVE_KEY));
+    }
+
+    // NBT değişince (aktif olunca) el "yeniden kaldırma" animasyonu oynamasın, çevirme bozulmasın.
+    // Fabric Item API'nin FabricItem arayüzündeki kanca.
+    public boolean allowNbtUpdateAnimation(PlayerEntity player, Hand hand, ItemStack oldStack, ItemStack newStack) {
+        return false;
     }
 }
